@@ -110,7 +110,10 @@ def normalize(k,v):
         for part in v.split(';'):
             a,sep,b=part.strip().partition('='); a=a.strip(); b=b.strip()
             if not sep or not re.fullmatch(CN,a):return None
-            val=normalize('총중량(KG)',b) if k=='컨테이너별 중량' else b
+            # Maersk waybills prefix the seal with the carrier's line code
+            # (e.g. "ML-KR1292377"); strip it so it still matches the same
+            # seal written plainly ("KR1292377") on a house B/L.
+            val=normalize('총중량(KG)',b) if k=='컨테이너별 중량' else re.sub(r'^ML-','',b)
             if not val or (a in result and result[a]!=val):return None
             result[a]=val
         return result
