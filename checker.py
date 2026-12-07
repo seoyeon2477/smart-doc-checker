@@ -1,132 +1,116 @@
-import re
-import csv
-import subprocess
-import shutil
-from decimal import Decimal, InvalidOperation
-
-FIELDS = {'BL 번호':r'B/L NO\.?|BL NO\.?|HBL NO\.?', 'POL':r'POL|PORT OF LOADING', 'POD':r'POD|PORT OF DISCHARGE', '모선명':r'VESSEL(?: NAME)?', '항차':r'VOYAGE', '총중량(KG)':r'GROSS WEIGHT|GWT', '포장 수량':r'PACKAGES|PACKAGE COUNT', 'HS CODE':r'HS CODE|H\.S\. CODE'}
-
+import re, subprocess, shutil, tempfile
+from pathlib import Path
+from decimal import Decimal
+FIELDS={'BL 번호':'B/L NO|BL NO|HBL NO','INVOICE NO':'INV(?:OICE)? NO|INVOICE NUMBER','POL':'POL|PORT OF LOADING','POD':'POD|PORT OF DISCHARGE','모선명':'VESSEL(?: NAME)?','항차':'VOYAGE','총중량(KG)':'GROSS WEIGHT|GWT|TOTAL GROSS WEIGHT','포장 수량':'PACKAGES|PACKAGE COUNT|TOTAL PACKAGES','CBM':'CBM|MEASUREMENT|TOTAL CBM','HS CODE':'HS CODE|H\\.S\\. CODE','컨테이너 번호':'CONTAINER NO|CONTAINER NUMBER','SEAL NO':'SEAL NO|SEAL NUMBER','컨테이너별 중량':'CONTAINER WEIGHTS'}
+CN=r'[A-Z]{4}\d{7}'
+NUM=r'\d[\d,]*(?:\.\d+)?'
 def extract(text):
-    result = {}
-    for name, aliases in FIELDS.items():
-        m = re.search(r'^\s*(?:'+aliases+r')\s*[:：]\s*([^\r\n]+)', text, re.I|re.M)
-        result[name] = m.group(1).strip() if m else ''
-    return result
+    out={}
+    for k,a in FIELDS.items():
+        vals=re.findall(r'^\s*\*?\s*(?:'+a+r')\.?\s*[:：]\s*([^\r\n]+)',text,re.I|re.M)
+        vals=list(dict.fromkeys(v.strip() for v in vals))
+        out[k]=vals[0] if len(vals)==1 else ''
+    # Recognize the supplied BL layout only when its distinctive markers exist.
+    if 'SHIPPER\'S LOAD AND COUNT' in text and 'LADEN ON BOARD' in text:
+        def put(k,p):
+            m=re.search(p,text,re.M|re.I)
+            if m and not out[k]: out[k]=m.group(1).strip()
+        put('BL 번호',r'^Page \d+ of \d+\s*\n([A-Z0-9]+)\s*$')
+        put('포장 수량',r'^\s*('+NUM+r') PACKAGES\s*\nSHIPPER')
+        put('총중량(KG)',r'SAID TO CONTAIN\s*\n\s*('+NUM+r' KGS?)')
+        put('CBM',r'^\s*('+NUM+r' CBM)\s*$')
+        m=re.search(r'^([^\n/]+) / ([A-Z0-9]+)\s*\n([^\n]+)\n([^\n]+)\nSURRENDER',text,re.M)
+        if m:
+            for k,v in zip(('모선명','항차','POL','POD'),m.groups()): out[k]=out[k] or v.strip()
+    pairs=re.findall(r'\b('+CN+r')\s*/\s*([A-Z0-9]+)\b',text)
+    details=re.findall(r'\b('+CN+r')\s+([A-Z0-9]+)\s+\d[\d,]*\s+PACKAGES?\s+('+NUM+r')\s+KGS?\b',text,re.I)
+    if pairs or details:
+        p=list(dict.fromkeys(pairs+[(a,b) for a,b,c in details]))
+        out['컨테이너 번호']=out['컨테이너 번호'] or ', '.join(sorted(set(a for a,b in p)))
+        out['SEAL NO']=out['SEAL NO'] or '; '.join(f'{a}={b}' for a,b in p)
+    if details: out['컨테이너별 중량']=out['컨테이너별 중량'] or '; '.join(f'{a}={c} KG' for a,b,c in details)
+    return out
 
-def normalize(name, value):
-    value = ' '.join(value.upper().split())
-    if name == '총중량(KG)':
-        m = re.fullmatch(r'([\d,.]+)\s*(KG|KGS)', value)
-        if not m: return None
-        try: return Decimal(m.group(1).replace(',',''))
-        except InvalidOperation: return None
-    if name == '포장 수량':
-        m = re.fullmatch(r'([\d,]+)\s*(?:PKGS?|PACKAGES)?', value)
-        return int(m.group(1).replace(',','')) if m else None
-    return value
+def normalize(k,v):
+    v=' '.join(v.upper().split())
+    if not v:return None
+    if k in ('총중량(KG)','포장 수량','CBM'):
+        units={'총중량(KG)':r'KGS?','포장 수량':r'PKGS?|PACKAGES?','CBM':r'CBM|M3'}[k]
+        m=re.fullmatch(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:'+units+r')?',v)
+        return Decimal(m[1].replace(',','')) if m else None
+    if k=='HS CODE':
+        parts=re.split(r'[,;\s]+',v); return frozenset(parts) if all(re.fullmatch(r'\d{6,10}',p) for p in parts) else None
+    if k=='컨테이너 번호':
+        parts=re.split(r'[,;\s]+',v); return frozenset(parts) if all(re.fullmatch(CN,p) for p in parts) else None
+    if k in ('SEAL NO','컨테이너별 중량'):
+        result={}
+        for part in v.split(';'):
+            a,sep,b=part.strip().partition('='); a=a.strip(); b=b.strip()
+            if not sep or not re.fullmatch(CN,a):return None
+            val=normalize('총중량(KG)',b) if k=='컨테이너별 중량' else b
+            if not val or (a in result and result[a]!=val):return None
+            result[a]=val
+        return result
+    if k in ('POL','POD'):
+        v=re.sub(r',\s*(?:REPUBLIC OF KOREA|SOUTH KOREA|KOREA|TURKIYE|TURKEY)$','',v)
+    return v
 
-def compare(left, right):
-    rows = []
-    for name in FIELDS:
-        a,b = left.get(name,'').strip(),right.get(name,'').strip()
-        x,y = normalize(name,a),normalize(name,b)
-        status = '확인 필요' if not a or not b or x is None or y is None else ('일치' if x==y else '불일치')
-        rows.append((name,a,b,status))
+def compare(a,b):
+    rows=[]
+    for k in FIELDS:
+        x,y=str(a.get(k,'') or ''),str(b.get(k,'') or '')
+        u,w=normalize(k,x),normalize(k,y)
+        rows.append((k,x,y,'확인 필요' if u is None or w is None else '일치' if u==w else '불일치'))
     return rows
 
 def read_image(path):
-    if not shutil.which('tesseract'):
-        raise RuntimeError('Tesseract OCR 설치 및 PATH 설정이 필요합니다. 텍스트 직접 입력은 가능합니다.')
-    p = subprocess.run(['tesseract',path,'stdout','-l','eng','--psm','6'],capture_output=True,timeout=60)
-    if p.returncode: raise RuntimeError(p.stderr.decode('utf-8',errors='replace'))
+    if not shutil.which('tesseract'):raise ValueError('Tesseract 설치 필요')
+    p=subprocess.run(['tesseract',str(path),'stdout','-l','eng'],capture_output=True,timeout=60,check=True)
     return p.stdout.decode('utf-8',errors='replace')
 
 def read_document(path):
-    from pathlib import Path
-    suffix = Path(path).suffix.lower()
-    if suffix == '.txt':
-        return Path(path).read_text(encoding='utf-8-sig')
-    if suffix == '.pdf':
+    p=Path(path); ext=p.suffix.lower()
+    if ext=='.xlsx':
+        if p.read_bytes()[:8]==bytes.fromhex('D0CF11E0A1B11AE1'):raise ValueError('암호화/DRM 또는 구형 Excel 형식입니다. 회사 승인된 일반 XLSX 사본을 사용하세요.')
+        from openpyxl import load_workbook
+        wb=load_workbook(p,read_only=True,data_only=True)
+        lines=[]
         try:
-            import fitz
-        except ImportError:
-            raise RuntimeError('PDF 지원을 위해 pip install pymupdf 를 실행하세요.')
-        import tempfile
-        pages = []
-        with fitz.open(path) as doc, tempfile.TemporaryDirectory() as tmp:
-            for i, page in enumerate(doc):
-                value = page.get_text()
-                if not value.strip():
-                    img = str(Path(tmp) / f'page_{i}.png')
-                    page.get_pixmap(dpi=250).save(img)
-                    value = read_image(img)
-                pages.append(value)
-        return '\n'.join(pages)
-    if suffix in ('.png','.jpg','.jpeg','.tif','.tiff','.bmp'):
-        return read_image(path)
-    raise ValueError('지원하지 않는 파일 형식입니다.')
-
-SAMPLE_A = '''BL NO: DEMO123456
+            for s in wb:
+                lines.append('[SHEET: '+s.title+']')
+                for i,row in enumerate(s.iter_rows(values_only=True)):
+                    if i>=10000:raise ValueError('시트당 10,000행 제한')
+                    vals=[str(v).strip() for v in row if v is not None and str(v).strip()]
+                    if vals:lines.append(' | '.join(vals))
+                    # adjacent label/value pairs only; ambiguous tables remain manual
+                    for j in range(len(vals)-1):
+                        for k,alias in FIELDS.items():
+                            if re.fullmatch(alias+r'\.?\s*:?',vals[j],re.I):lines.append(vals[j].rstrip(':')+': '+vals[j+1])
+        finally:wb.close()
+        return '\n'.join(lines)
+    if ext=='.txt':return p.read_text(encoding='utf-8-sig')
+    if ext=='.pdf':
+        import fitz
+        with fitz.open(p) as doc,tempfile.TemporaryDirectory() as tmp:
+            if doc.needs_pass:raise ValueError('암호화 PDF는 지원하지 않습니다.')
+            if len(doc)>30:raise ValueError('PDF 30페이지 제한')
+            pages=[]
+            for i,page in enumerate(doc):
+                t=page.get_text()
+                if not t.strip():
+                    img=Path(tmp)/f'{i}.png';page.get_pixmap(dpi=200).save(img);t=read_image(img)
+                pages.append(t)
+            return '\n'.join(pages)
+    if ext in ('.png','.jpg','.jpeg'):return read_image(p)
+    raise ValueError('지원하지 않는 형식')
+SAMPLE_A='''INV NO: DEMO-001
 POL: BUSAN
 POD: IZMIT
-VESSEL: SAMPLE VESSEL
-VOYAGE: 001W
-GROSS WEIGHT: 11203 KG
+GROSS WEIGHT: 12000 KG
 PACKAGES: 20
-HS CODE: 390120'''
-SAMPLE_B = SAMPLE_A.replace('POD: IZMIT','POD: MERSIN').replace('11203 KG','11,203.00 KGS').replace('PACKAGES: 20','PACKAGES: 21').replace('HS CODE: 390120','')
-
-def main():
-    import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title('Smart Doc Checker | 선적서류 검증'); root.geometry('1050x800')
-    ttk.Label(root,text='Smart Doc Checker',font=('Arial',22,'bold')).pack(pady=10)
-    ttk.Label(root,text='서류 최대 2개 비교 · OCR 결과를 원본과 대조 후 수정하세요.').pack()
-    top=ttk.Frame(root); top.pack(fill='both',expand=True,padx=15,pady=10)
-    boxes=[]
-    def load(box, filename):
-        path=filedialog.askopenfilename(filetypes=[('Documents','*.pdf *.txt *.png *.jpg *.jpeg *.tif *.tiff *.bmp')])
-        if not path:return
-        try:
-            value=read_document(path); box.delete('1.0','end'); box.insert('1.0',value); filename.set(__import__('os').path.basename(path))
-        except Exception as e: messagebox.showerror('OCR 오류',str(e))
-    filenames=[]
-    for label in ('기준 서류 A','비교 서류 B'):
-        frame=ttk.LabelFrame(top,text=label); frame.pack(side='left',fill='both',expand=True,padx=5)
-        kind=ttk.Combobox(frame,values=('SR','Draft BL','HBL','MBL','CIPL','기타'),state='readonly'); kind.set('SR' if not boxes else 'Draft BL'); kind.pack(pady=3)
-        filename=tk.StringVar(value='파일 미선택'); filenames.append(filename); ttk.Label(frame,textvariable=filename).pack()
-        box=tk.Text(frame,height=12,width=45,wrap='word'); box.pack(fill='both',expand=True,padx=5,pady=5); boxes.append(box)
-        ttk.Button(frame,text='서류 파일 선택 (PDF / 이미지 / TXT)',command=lambda b=box,f=filename:load(b,f)).pack(pady=5)
-    controls=ttk.Frame(root); controls.pack(pady=5)
-    tree=ttk.Treeview(root,columns=('field','a','b','status'),show='headings',height=8)
-    for key,title,width in [('field','항목',150),('a','기준값',300),('b','비교값',300),('status','판정',120)]:
-        tree.heading(key,text=title); tree.column(key,width=width)
-    tree.tag_configure('불일치',foreground='#b42318'); tree.tag_configure('확인 필요',foreground='#9a6700')
-    summary=tk.StringVar(value='비교 전')
-    rows=[]
-    def run():
-        if any(not b.get('1.0','end').strip() for b in boxes):
-            return messagebox.showinfo('안내','서류 2개의 내용을 입력하거나 불러오세요.')
-        rows[:]=compare(*(extract(b.get('1.0','end')) for b in boxes))
-        tree.delete(*tree.get_children())
-        for row in rows: tree.insert('','end',values=row,tags=(row[-1],))
-        summary.set(' / '.join(f'{s}: {sum(r[-1]==s for r in rows)}건' for s in ('일치','불일치','확인 필요')))
-    def sample():
-        for box,value in zip(boxes,(SAMPLE_A,SAMPLE_B)):
-            box.delete('1.0','end');box.insert('1.0',value)
-        for f in filenames: f.set('시연용 샘플')
-        run()
-    def save():
-        if any(not b.get('1.0','end').strip() for b in boxes): return messagebox.showinfo('안내','서류 2개가 필요합니다.')
-        run()
-        if not rows: return messagebox.showinfo('안내','먼저 비교하세요.')
-        path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv')])
-        if path:
-            with open(path,'w',encoding='utf-8-sig',newline='') as f:
-                w=csv.writer(f);w.writerow(['항목','기준값','비교값','판정']);w.writerows([["'"+v if v.startswith(('=','+','-','@','\t','\r')) else v for v in r] for r in rows])
-    for label,fn in [('예시 불러오기',sample),('서류 비교',run),('CSV 저장',save)]: ttk.Button(controls,text=label,command=fn).pack(side='left',padx=6)
-    ttk.Label(root,textvariable=summary).pack(pady=5);tree.pack(fill='x',padx=20,pady=5)
-    ttk.Label(root,text='누락·형식 오류는 확인 필요로 표시합니다. 일치는 서류 승인이나 신고 적합성을 의미하지 않습니다.').pack(pady=10)
-    root.mainloop()
-
-if __name__=='__main__': main()
+CBM: 45.5
+HS CODE: 870829, 731815
+CONTAINER NO: ABCU1234567
+SEAL NO: ABCU1234567=DEMO1
+CONTAINER WEIGHTS: ABCU1234567=12000 KG'''
+SAMPLE_B=SAMPLE_A.replace('12000 KG','12,000.00 KGS').replace('IZMIT','MERSIN').replace('870829, 731815','731815, 870829')

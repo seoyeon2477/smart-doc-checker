@@ -1,11 +1,10 @@
-test_bad_number (test_checker.Tests.test_bad_number) ... ok
-test_case (test_checker.Tests.test_case) ... ok
-test_empty (test_checker.Tests.test_empty) ... ok
-test_same (test_checker.Tests.test_same) ... ok
-test_sample (test_checker.Tests.test_sample) ... ok
-test_unit (test_checker.Tests.test_unit) ... ok
+test_conflict (test_checker.Tests.test_conflict) ... ok
+test_encrypted (test_checker.Tests.test_encrypted) ... ok
+test_excel (test_checker.Tests.test_excel) ... ok
+test_samples (test_checker.Tests.test_samples) ... ok
+test_seal (test_checker.Tests.test_seal) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 0.002s
+Ran 5 tests in 0.137s
 
 OK

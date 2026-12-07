@@ -1,12 +1,9 @@
-# Smart Doc Checker Web
-공개 시연용 선적서류 2개 비교 프로그램. 실제 고객 서류 사용 금지.
-
+# Smart Doc Checker v3.0
+PDF BL / XLSX CIPL 비교용 공개 시연 프로그램. 실제 고객 문서 업로드 금지.
 ## 배포
-GitHub 공개 저장소에 app.py, checker.py, requirements.txt, packages.txt를 업로드하고 Streamlit Community Cloud에서 app.py를 선택합니다.
-## 로컬 실행
-pip install -r requirements.txt
-streamlit run app.py
-이미지 OCR에는 Tesseract 및 영어 언어 데이터 설치가 필요합니다.
+기존 GitHub 저장소에 ZIP 내부 7개 파일을 같은 이름으로 덮어쓰고 Commit changes. 기존 Streamlit URL 유지. requirements.txt 변경으로 재설치될 수 있음.
+로컬: pip install -r requirements.txt; streamlit run app.py. 이미지 OCR은 Tesseract 별도 설치.
 ## 사용
-가상 샘플 불러오기 또는 두 파일을 각각 선택하고 문자 추출을 누릅니다. 추출 텍스트를 확인하고 서류 정합성 검증을 누릅니다. CSV 다운로드 가능.
-영문 라벨: 값 형식 중심이며 실제 신고 적합성은 판단하지 않습니다.
+두 파일을 선택하고 각각 문자 및 데이터 추출. 추출 텍스트 및 13개 검증 항목을 원본과 대조하여 수정 후 비교, CSV 다운로드.
+일반 XLSX의 모든 시트를 읽고 인접 라벨/값을 추출한다. 복잡한 표, 병합셀, 수식 캐시 누락, 합계 계산은 수동 확인 필요. 암호화/DRM 파일은 지원하지 않는다. 컨테이너별 중량과 seal은 컨테이너번호=값; 컨테이너번호=값 형식. HS 코드는 순서 무관 비교하되 자릿수 차이는 불일치. 서류 유형 선택은 표시용이다.
+테스트는 로컬 로직 중심이며 실제 Streamlit 배포 및 OCR 통합 검증은 미완료. 실제 첨부 서류는 배포 파일에 포함하지 않음.
