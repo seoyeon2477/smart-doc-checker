@@ -1,34 +1,97 @@
 import re, subprocess, shutil, tempfile
 from pathlib import Path
 from decimal import Decimal
-FIELDS={'BL 번호':'B/L NO|BL NO|HBL NO','INVOICE NO':'INV(?:OICE)? NO|INVOICE NUMBER','POL':'POL|PORT OF LOADING','POD':'POD|PORT OF DISCHARGE','모선명':'VESSEL(?: NAME)?','항차':'VOYAGE','총중량(KG)':'GROSS WEIGHT|GWT|TOTAL GROSS WEIGHT','포장 수량':'PACKAGES|PACKAGE COUNT|TOTAL PACKAGES','CBM':'CBM|MEASUREMENT|TOTAL CBM','HS CODE':'HS CODE|H\\.S\\. CODE','컨테이너 번호':'CONTAINER NO|CONTAINER NUMBER','SEAL NO':'SEAL NO|SEAL NUMBER','컨테이너별 중량':'CONTAINER WEIGHTS'}
+FIELDS={'BL 번호':'B/L NO|BL NO|HBL NO','INVOICE NO':'INV(?:OICE)? NO|INVOICE NUMBER','POL':'POL|PORT OF LOADING','POD':'POD|PORT OF DISCHARGE','모선명':'VESSEL(?: NAME)?','항차':'VOYAGE(?: NO)?','총중량(KG)':'GROSS WEIGHT|GWT|TOTAL GROSS WEIGHT','포장 수량':'PACKAGES|PACKAGE COUNT|TOTAL PACKAGES','CBM':'CBM|MEASUREMENT|TOTAL CBM','HS CODE':'HS CODE|H\\.S\\. CODE','컨테이너 번호':'CONTAINER NO|CONTAINER NUMBER','SEAL NO':'SEAL NO|SEAL NUMBER','컨테이너별 중량':'CONTAINER WEIGHTS'}
 CN=r'[A-Z]{4}\d{7}'
 NUM=r'\d[\d,]*(?:\.\d+)?'
+# Fields where "라벨\n값" (label alone on a line, value on the next) is safe to
+# auto-fill, plus the shape a value must have to be accepted. This catches
+# box/table-style transport documents where PDF text extraction puts the
+# label and its value on separate lines with no colon between them.
+NEXTLINE_VALIDITY={'BL 번호':r'[A-Z0-9][A-Z0-9\-/]{3,19}','POL':r'[A-Za-z][A-Za-z,.\s]{1,59}','POD':r'[A-Za-z][A-Za-z,.\s]{1,59}','모선명':r'[A-Za-z0-9][A-Za-z0-9 \-]{1,39}','항차':r'[A-Za-z0-9][A-Za-z0-9\-]{0,11}'}
+
+def _dec(v):
+    try:return Decimal(v.replace(',',''))
+    except Exception:return None
+
 def extract(text):
     out={}
+    lines=text.splitlines()
     for k,a in FIELDS.items():
-        vals=re.findall(r'^\s*\*?\s*(?:'+a+r')\.?\s*[:：]\s*([^\r\n]+)',text,re.I|re.M)
-        vals=list(dict.fromkeys(v.strip() for v in vals))
-        out[k]=vals[0] if len(vals)==1 else ''
-    # Recognize the supplied BL layout only when its distinctive markers exist.
-    if 'SHIPPER\'S LOAD AND COUNT' in text and 'LADEN ON BOARD' in text:
-        def put(k,p):
-            m=re.search(p,text,re.M|re.I)
-            if m and not out[k]: out[k]=m.group(1).strip()
-        put('BL 번호',r'^Page \d+ of \d+\s*\n([A-Z0-9]+)\s*$')
-        put('포장 수량',r'^\s*('+NUM+r') PACKAGES\s*\nSHIPPER')
-        put('총중량(KG)',r'SAID TO CONTAIN\s*\n\s*('+NUM+r' KGS?)')
-        put('CBM',r'^\s*('+NUM+r' CBM)\s*$')
-        m=re.search(r'^([^\n/]+) / ([A-Z0-9]+)\s*\n([^\n]+)\n([^\n]+)\nSURRENDER',text,re.M)
-        if m:
-            for k,v in zip(('모선명','항차','POL','POD'),m.groups()): out[k]=out[k] or v.strip()
-    pairs=re.findall(r'\b('+CN+r')\s*/\s*([A-Z0-9]+)\b',text)
-    details=re.findall(r'\b('+CN+r')\s+([A-Z0-9]+)\s+\d[\d,]*\s+PACKAGES?\s+('+NUM+r')\s+KGS?\b',text,re.I)
-    if pairs or details:
-        p=list(dict.fromkeys(pairs+[(a,b) for a,b,c in details]))
-        out['컨테이너 번호']=out['컨테이너 번호'] or ', '.join(sorted(set(a for a,b in p)))
-        out['SEAL NO']=out['SEAL NO'] or '; '.join(f'{a}={b}' for a,b in p)
-    if details: out['컨테이너별 중량']=out['컨테이너별 중량'] or '; '.join(f'{a}={c} KG' for a,b,c in details)
+        cands=[m.group(1).strip() for m in re.finditer(r'^\s*\*?\s*(?:'+a+r')\.?\s*[:：]\s*([^\r\n]+)',text,re.I|re.M)]
+        if k in NEXTLINE_VALIDITY:
+            label_re=re.compile(r'\s*\*?\s*(?:'+a+r')\.?\s*:?\s*',re.I)
+            for i,line in enumerate(lines):
+                if line.strip() and label_re.fullmatch(line):
+                    j=i+1
+                    while j<len(lines) and not lines[j].strip():j+=1
+                    if j<len(lines) and re.fullmatch(NEXTLINE_VALIDITY[k],lines[j].strip()):
+                        cands.append(lines[j].strip())
+        cands=list(dict.fromkeys(c for c in cands if c))
+        out[k]=cands[0] if len(cands)==1 else ''
+
+    # Fallback for documents where vessel/voyage/POL/POD have no text label at
+    # all (pre-printed form graphics) but still follow the common
+    # "VESSEL / VOYAGE" line directly above two location lines.
+    if not (out['모선명'] and out['항차'] and out['POL'] and out['POD']):
+        for i,line in enumerate(lines):
+            m=re.fullmatch(r'([A-Z][A-Z0-9 ]{2,30}) / ([A-Z0-9]{2,12})',line.strip(),re.I)
+            if not m or i+2>=len(lines):continue
+            pol,pod=lines[i+1].strip(),lines[i+2].strip()
+            if re.fullmatch(NEXTLINE_VALIDITY['POL'],pol) and re.fullmatch(NEXTLINE_VALIDITY['POD'],pod):
+                out['모선명']=out['모선명'] or m.group(1).strip()
+                out['항차']=out['항차'] or m.group(2).strip()
+                out['POL']=out['POL'] or pol
+                out['POD']=out['POD'] or pod
+                break
+
+    # Fallback for a bare reference code with no label, directly under a
+    # generic "Page N of M" header (common PDF export convention).
+    if not out['BL 번호']:
+        m=re.search(r'^\s*Page\s+\d+\s+of\s+\d+\s*\n([A-Z0-9]{6,20})\s*$',text,re.I|re.M)
+        if m:out['BL 번호']=m.group(1)
+
+    # Container numbers/seals: accepts "CONTAINER/SEAL" or "CONTAINER SEAL"
+    # layouts, independent of which carrier's template produced the text.
+    pairs=list(dict.fromkeys(re.findall(r'\b('+CN+r')[\s/]+([A-Z0-9][A-Z0-9\-]{2,14})\b',text)))
+    if pairs:
+        out['컨테이너 번호']=out['컨테이너 번호'] or ', '.join(sorted(set(a for a,b in pairs)))
+        out['SEAL NO']=out['SEAL NO'] or '; '.join(f'{a}={b}' for a,b in pairs)
+
+    # Per-container weight/CBM/packages: take the nearest matching value that
+    # follows each container-number mention (up to the next container number
+    # or 400 chars), regardless of what sits between them on the page -
+    # works whether a row is one line or spread across several.
+    positions=[(m.start(),m.group()) for m in re.finditer(r'\b'+CN+r'\b',text)]
+    wre,cre,pre=(re.compile(r'('+NUM+r')\s*'+u+r'\b',re.I) for u in (r'KGS?',r'CBM',r'PACKAGES?'))
+    cweight,ccbm,cpkg={},{},{}
+    for idx,(pos,cno) in enumerate(positions):
+        end=positions[idx+1][0] if idx+1<len(positions) else min(len(text),pos+400)
+        window=text[pos:end]
+        for store,rx in ((cweight,wre),(ccbm,cre),(cpkg,pre)):
+            m=rx.search(window)
+            if m:store.setdefault(cno,m.group(1))
+    if cweight and not out['컨테이너별 중량']:
+        out['컨테이너별 중량']='; '.join(f'{c}={v} KG' for c,v in cweight.items())
+
+    # Grand totals: a line that is *only* "<number> UNIT", excluding any
+    # value already attributed to a single container above - those are line
+    # items, not the total, even though they're also formatted as a bare
+    # "<number> UNIT" line in some templates.
+    def grand_total(unit,per_container):
+        used={_dec(v) for v in per_container.values()}
+        for line in lines:
+            m=re.fullmatch(r'\s*('+NUM+r')\s*('+unit+r')\s*',line,re.I)
+            if m and _dec(m.group(1)) not in used:return f'{m.group(1)} {m.group(2).upper()}'
+        return ''
+    if not out['총중량(KG)']:out['총중량(KG)']=grand_total(r'KGS?',cweight)
+    if not out['CBM']:out['CBM']=grand_total(r'CBM',ccbm)
+    if not out['포장 수량']:
+        total=grand_total(r'PACKAGES?',cpkg)
+        if not total:
+            m=re.search(r'CONTAIN\D{0,10}('+NUM+r')\s*PACKAGES?\b',text,re.I)
+            if m:total=m.group(1)
+        out['포장 수량']=total
     return out
 
 def normalize(k,v):
