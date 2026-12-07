@@ -1,0 +1,11 @@
+test_bad_number (test_checker.Tests.test_bad_number) ... ok
+test_case (test_checker.Tests.test_case) ... ok
+test_empty (test_checker.Tests.test_empty) ... ok
+test_same (test_checker.Tests.test_same) ... ok
+test_sample (test_checker.Tests.test_sample) ... ok
+test_unit (test_checker.Tests.test_unit) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.002s
+
+OK
