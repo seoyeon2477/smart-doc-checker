@@ -1,18 +1,36 @@
 import re, subprocess, shutil, tempfile
 from pathlib import Path
 from decimal import Decimal
-FIELDS={'BL 번호':'B/L NO|BL NO|HBL NO','INVOICE NO':'INV(?:OICE)? NO|INVOICE NUMBER','POL':'POL|PORT OF LOADING','POD':'POD|PORT OF DISCHARGE','모선명':'VESSEL(?: NAME)?','항차':'VOYAGE(?: NO)?','총중량(KG)':'GROSS WEIGHT|GWT|TOTAL GROSS WEIGHT','포장 수량':'PACKAGES|PACKAGE COUNT|TOTAL PACKAGES','CBM':'CBM|MEASUREMENT|TOTAL CBM','HS CODE':'HS CODE|H\\.S\\. CODE','컨테이너 번호':'CONTAINER NO|CONTAINER NUMBER','SEAL NO':'SEAL NO|SEAL NUMBER','컨테이너별 중량':'CONTAINER WEIGHTS'}
+FIELDS={'BL 번호':'B/L NO|BL NO|HBL NO','INVOICE NO':'INV(?:OICE)? NO|INVOICE NUMBER','POL':'POL|PORT OF LOADING','POD':'POD|PORT OF DISCHARGE|PLACE OF DELIVERY','모선명':'VESSEL(?: NAME)?','항차':'VOYAGE(?: NO)?','총중량(KG)':'GROSS WEIGHT|GWT|TOTAL GROSS WEIGHT','포장 수량':'PACKAGES|PACKAGE COUNT|TOTAL PACKAGES','CBM':'CBM|MEASUREMENT|TOTAL CBM','HS CODE':'HS CODE|H\\.S\\. CODE','컨테이너 번호':'CONTAINER NO|CONTAINER NUMBER','SEAL NO':'SEAL NO|SEAL NUMBER','컨테이너별 중량':'CONTAINER WEIGHTS'}
 CN=r'[A-Z]{4}\d{7}'
 NUM=r'\d[\d,]*(?:\.\d+)?'
 # Fields where "라벨\n값" (label alone on a line, value on the next) is safe to
 # auto-fill, plus the shape a value must have to be accepted. This catches
 # box/table-style transport documents where PDF text extraction puts the
 # label and its value on separate lines with no colon between them.
-NEXTLINE_VALIDITY={'BL 번호':r'[A-Z0-9][A-Z0-9\-/]{3,19}','POL':r'[A-Za-z][A-Za-z,.\s]{1,59}','POD':r'[A-Za-z][A-Za-z,.\s]{1,59}','모선명':r'[A-Za-z0-9][A-Za-z0-9 \-]{1,39}','항차':r'[A-Za-z0-9][A-Za-z0-9\-]{0,11}'}
+NEXTLINE_VALIDITY={'BL 번호':r'[A-Z0-9][A-Z0-9\-/]{3,19}','POL':r'[A-Za-z][A-Za-z,.()\s]{1,59}','POD':r'[A-Za-z][A-Za-z,.()\s]{1,59}','모선명':r'[A-Za-z0-9][A-Za-z0-9 \-]{1,39}','항차':r'[A-Za-z0-9][A-Za-z0-9\-]{0,11}'}
 
 def _dec(v):
     try:return Decimal(v.replace(',',''))
     except Exception:return None
+
+_LABEL_RES=[re.compile(r'\s*\*?\s*(?:'+a+r')\.?\s*:?\s*',re.I) for a in FIELDS.values()]
+def _is_label(line):
+    # True if a line is itself one of our known field labels (with or without
+    # a trailing colon) - used to stop a "value on the next line" guess from
+    # grabbing the *next* label when a template prints several labels in a
+    # row with no values in between.
+    return any(r.fullmatch(line) for r in _LABEL_RES)
+
+_PLACE_STOPWORDS={'to','for','by','of','the','and','in','on','at','is','as','with','from','or'}
+_PLACE_DENYLIST=re.compile(r'\b(LTD|GMBH|CORP|INC|CARRIER|AGENT|FORWARDER|CO\.)\b',re.I)
+def _plausible_place(s):
+    # Guards the POL/POD "next line" guess against prose that merely happens
+    # to be letters/commas/spaces - e.g. a trailing signature block or an
+    # unrelated instruction line sitting where a port name would be.
+    if _PLACE_DENYLIST.search(s):return False
+    words=s.split()
+    return bool(words) and words[-1].strip('.,').lower() not in _PLACE_STOPWORDS
 
 def extract(text):
     out={}
@@ -25,7 +43,7 @@ def extract(text):
                 if line.strip() and label_re.fullmatch(line):
                     j=i+1
                     while j<len(lines) and not lines[j].strip():j+=1
-                    if j<len(lines) and re.fullmatch(NEXTLINE_VALIDITY[k],lines[j].strip()):
+                    if j<len(lines) and not _is_label(lines[j]) and re.fullmatch(NEXTLINE_VALIDITY[k],lines[j].strip()) and (k not in ('POL','POD') or _plausible_place(lines[j].strip())):
                         cands.append(lines[j].strip())
         cands=list(dict.fromkeys(c for c in cands if c))
         out[k]=cands[0] if len(cands)==1 else ''
@@ -38,7 +56,25 @@ def extract(text):
             m=re.fullmatch(r'([A-Z][A-Z0-9 ]{2,30}) / ([A-Z0-9]{2,12})',line.strip(),re.I)
             if not m or i+2>=len(lines):continue
             pol,pod=lines[i+1].strip(),lines[i+2].strip()
-            if re.fullmatch(NEXTLINE_VALIDITY['POL'],pol) and re.fullmatch(NEXTLINE_VALIDITY['POD'],pod):
+            if re.fullmatch(NEXTLINE_VALIDITY['POL'],pol) and re.fullmatch(NEXTLINE_VALIDITY['POD'],pod) and _plausible_place(pol) and _plausible_place(pod):
+                out['모선명']=out['모선명'] or m.group(1).strip()
+                out['항차']=out['항차'] or m.group(2).strip()
+                out['POL']=out['POL'] or pol
+                out['POD']=out['POD'] or pod
+                break
+
+    # Fallback for templates where the label block is printed well apart from
+    # (and in a different order than) the value block, so no line-adjacency
+    # heuristic can line them up. Vessel/voyage is still self-identifying via
+    # the "<name> V# <voyage>" convention several carriers use, and the two
+    # location lines that immediately follow it in the text stream are that
+    # row's ports - regardless of where the printed labels end up.
+    if not (out['모선명'] and out['항차'] and out['POL'] and out['POD']):
+        for i,line in enumerate(lines):
+            m=re.fullmatch(r'([A-Za-z][A-Za-z0-9 ]{1,30})\s+V#\s*([A-Z0-9]+)',line.strip())
+            if not m or i+2>=len(lines):continue
+            pol,pod=lines[i+1].strip(),lines[i+2].strip()
+            if re.fullmatch(NEXTLINE_VALIDITY['POL'],pol) and re.fullmatch(NEXTLINE_VALIDITY['POD'],pod) and _plausible_place(pol) and _plausible_place(pod):
                 out['모선명']=out['모선명'] or m.group(1).strip()
                 out['항차']=out['항차'] or m.group(2).strip()
                 out['POL']=out['POL'] or pol
@@ -82,7 +118,12 @@ def extract(text):
         used={_dec(v) for v in per_container.values()}
         for line in lines:
             m=re.fullmatch(r'\s*('+NUM+r')\s*('+unit+r')\s*',line,re.I)
-            if m and _dec(m.group(1)) not in used:return f'{m.group(1)} {m.group(2).upper()}'
+            if not m:continue
+            val=_dec(m.group(1))
+            # A wrapped line fragment (e.g. a weight split across two lines by
+            # the PDF's column width) often leaves a bare "0 KG" remainder;
+            # a real shipment total is never exactly zero, so skip it.
+            if val not in used and val:return f'{m.group(1)} {m.group(2).upper()}'
         return ''
     if not out['총중량(KG)']:out['총중량(KG)']=grand_total(r'KGS?',cweight)
     if not out['CBM']:out['CBM']=grand_total(r'CBM',ccbm)
