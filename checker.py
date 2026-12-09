@@ -32,6 +32,36 @@ def _plausible_place(s):
     words=s.split()
     return bool(words) and words[-1].strip('.,').lower() not in _PLACE_STOPWORDS
 
+_NUM_PREFIX_RE=re.compile(r'^\s*\(?\d+\)?[.)]\s*')
+def _fmt_num(v):
+    # Numbers read back from Excel carry binary rounding noise (e.g.
+    # 17.628999999999998); round for display and for the unit-suffixed text
+    # the container-table synthesis below produces.
+    if isinstance(v,(int,float)):
+        s=f'{round(float(v),3):.3f}'.rstrip('0').rstrip('.')
+        return s if s else '0'
+    return str(v).strip()
+
+# Column headers that identify a spreadsheet packing-list/container table,
+# mapped to the unit each column's values should be read with once a header
+# row is found. Matched against each header cell independently of its
+# neighbours, so this isn't tied to any one workbook's column order or
+# wording as long as it uses this common vocabulary.
+_HEADER_SLOTS=[('container_no',r'CONTAINER\s*NO\.?|CNTR\s*NO\.?|CONTAINER\s*NUMBER'),
+    ('seal_no',r'SEAL\s*NO\.?|SEAL\s*NUMBER'),
+    ('gross_weight',r'GROSS\s*W[/.]?T\.?|GROSS\s*WEIGHT'),
+    ('cbm',r'MEASURE(?:MENT)?\.?|\bCBM\b|\bM3\b'),
+    ('package',r'PACKAGES?\b|PKGS?\b')]
+def _detect_header(cells):
+    mapping={};claimed=set()
+    for ci,val in cells.items():
+        norm=' '.join(str(val).split())
+        for slot,pat in _HEADER_SLOTS:
+            if slot in claimed:continue
+            if re.search(pat,norm,re.I):
+                mapping[ci]=slot;claimed.add(slot);break
+    return mapping if len(claimed)>=2 else None
+
 def extract(text):
     out={}
     lines=text.splitlines()
@@ -186,22 +216,77 @@ def read_document(path):
             for s in wb:
                 lines.append('[SHEET: '+s.title+']')
                 data_rows=0
-                for row in s.iter_rows(values_only=True):
+                blank_streak=0
+                sheet_rows={}
+                for ridx,row in enumerate(s.iter_rows(values_only=True)):
                     # Excel's "used range" often extends far past the real data
-                    # (e.g. formatting applied to whole columns), so a sheet can
-                    # report hundreds of thousands of trailing blank rows - up
-                    # to Excel's own 1,048,576-row ceiling, which needs no extra
-                    # cap of ours. Only rows that actually contain something
-                    # count toward the 10,000-row data limit below.
-                    vals=[str(v).strip() for v in row if v is not None and str(v).strip()]
-                    if not vals:continue
+                    # (e.g. formatting applied to whole columns), reporting
+                    # hundreds of thousands of trailing blank rows. Scanning
+                    # all of them is needlessly slow, and no real table has a
+                    # gap this wide in the middle of its data, so once we've
+                    # gone 5,000 rows without a single value we've clearly
+                    # moved past the sheet's actual content.
+                    cells={ci:v for ci,v in enumerate(row) if v is not None and str(v).strip()}
+                    if not cells:
+                        blank_streak+=1
+                        if blank_streak>=5000:break
+                        continue
+                    blank_streak=0
                     data_rows+=1
                     if data_rows>10000:raise ValueError('시트당 실제 데이터 10,000행 제한')
+                    sheet_rows[ridx]=cells
+                    vals=[str(v).strip() for _,v in sorted(cells.items())]
                     lines.append(' | '.join(vals))
-                    # adjacent label/value pairs only; ambiguous tables remain manual
-                    for j in range(len(vals)-1):
+                    # A bare two-cell row ["Label", "Value"] is unambiguous.
+                    # Wider rows are left alone here - a multi-column header
+                    # row (e.g. "Invoice No | Rate | Qty | ...") would
+                    # otherwise pair its first label with whatever its
+                    # neighbouring column heading happens to be.
+                    if len(vals)==2:
                         for k,alias in FIELDS.items():
-                            if re.fullmatch(alias+r'\.?\s*:?',vals[j],re.I):lines.append(vals[j].rstrip(':')+': '+vals[j+1])
+                            if re.fullmatch(alias+r'\.?\s*:?',vals[0],re.I):lines.append(vals[0].rstrip(':')+': '+vals[1])
+                # Second pass over the (much smaller) non-blank rows collected
+                # above, to catch two layouts regex-over-row-text alone can't:
+                # a form where the label sits directly above its value in the
+                # same column (common once cells are merged for alignment),
+                # and a packing-list-style table whose unit (KG/CBM/packages)
+                # lives only in the column header, not next to every value.
+                table_rows=set()
+                for ridx in sorted(sheet_rows):
+                    cells=sheet_rows[ridx]
+                    mapping=_detect_header(cells)
+                    # A row recognized as a table header (e.g. "CNTR No. | Seal
+                    # No. | Package | ...") is not a scalar form label - don't
+                    # let a single column heading pair up with just the first
+                    # data row's value underneath it.
+                    if not mapping:
+                        for ci,val in cells.items():
+                            label=_NUM_PREFIX_RE.sub('',str(val)).strip()
+                            if not _is_label(label):continue
+                            nxt=sheet_rows.get(ridx+1,{})
+                            cand=str(nxt.get(ci,'')).strip()
+                            # Reject a "value" that is itself another label -
+                            # a sheet laid out as sequential [label, value]
+                            # rows (not label-above-value-below) would
+                            # otherwise pair one row's label with the next
+                            # row's unrelated label sitting in the same column.
+                            if cand and not _is_label(cand):
+                                lines.append(f'{label.rstrip(":")}: {cand}')
+                    if ridx in table_rows or not mapping:continue
+                    r=ridx+1
+                    while r in sheet_rows:
+                        parts=[]
+                        for ci,slot in mapping.items():
+                            val=sheet_rows[r].get(ci)
+                            if val is None or not str(val).strip():continue
+                            if slot=='package':parts.append(f'{_fmt_num(val)} PACKAGES')
+                            elif slot=='gross_weight':parts.append(f'{_fmt_num(val)} KGS')
+                            elif slot=='cbm':parts.append(f'{_fmt_num(val)} CBM')
+                            else:parts.append(str(val).strip())
+                        if not parts:break
+                        lines.append(' '.join(parts))
+                        table_rows.add(r)
+                        r+=1
         finally:wb.close()
         return '\n'.join(lines)
     if ext=='.txt':return p.read_text(encoding='utf-8-sig')
