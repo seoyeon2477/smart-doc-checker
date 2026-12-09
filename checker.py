@@ -186,14 +186,13 @@ def read_document(path):
             for s in wb:
                 lines.append('[SHEET: '+s.title+']')
                 data_rows=0
-                for i,row in enumerate(s.iter_rows(values_only=True)):
+                for row in s.iter_rows(values_only=True):
                     # Excel's "used range" often extends far past the real data
                     # (e.g. formatting applied to whole columns), so a sheet can
-                    # report tens of thousands of trailing blank rows. Only rows
-                    # that actually contain something count toward the limit;
-                    # the raw scan itself is still capped so a truly huge or
-                    # corrupted sheet can't hang the app.
-                    if i>=200000:raise ValueError('시트 스캔 범위가 너무 큽니다 (20만 행 초과).')
+                    # report hundreds of thousands of trailing blank rows - up
+                    # to Excel's own 1,048,576-row ceiling, which needs no extra
+                    # cap of ours. Only rows that actually contain something
+                    # count toward the 10,000-row data limit below.
                     vals=[str(v).strip() for v in row if v is not None and str(v).strip()]
                     if not vals:continue
                     data_rows+=1
