@@ -185,10 +185,20 @@ def read_document(path):
         try:
             for s in wb:
                 lines.append('[SHEET: '+s.title+']')
+                data_rows=0
                 for i,row in enumerate(s.iter_rows(values_only=True)):
-                    if i>=10000:raise ValueError('시트당 10,000행 제한')
+                    # Excel's "used range" often extends far past the real data
+                    # (e.g. formatting applied to whole columns), so a sheet can
+                    # report tens of thousands of trailing blank rows. Only rows
+                    # that actually contain something count toward the limit;
+                    # the raw scan itself is still capped so a truly huge or
+                    # corrupted sheet can't hang the app.
+                    if i>=200000:raise ValueError('시트 스캔 범위가 너무 큽니다 (20만 행 초과).')
                     vals=[str(v).strip() for v in row if v is not None and str(v).strip()]
-                    if vals:lines.append(' | '.join(vals))
+                    if not vals:continue
+                    data_rows+=1
+                    if data_rows>10000:raise ValueError('시트당 실제 데이터 10,000행 제한')
+                    lines.append(' | '.join(vals))
                     # adjacent label/value pairs only; ambiguous tables remain manual
                     for j in range(len(vals)-1):
                         for k,alias in FIELDS.items():
